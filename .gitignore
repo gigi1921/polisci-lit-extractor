@@ -4,3 +4,5 @@ __pycache__/
 qdrant_data/
 .env
 *.log
+
+estado_scraping.json

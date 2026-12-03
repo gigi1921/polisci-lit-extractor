@@ -1,20 +1,62 @@
-﻿import requests
+﻿import os
 import json
-import ollama
+import time
+import requests
 from qdrant_client import QdrantClient
 from qdrant_client.models import PointStruct, VectorParams, Distance
 from sentence_transformers import SentenceTransformer
 
-print("Iniciando sistemas locales...")
-cliente_qdrant = QdrantClient(url="http://localhost:6333")
-coleccion = "literatura_phd"
-modelo_vectores = SentenceTransformer('intfloat/multilingual-e5-small')
+# --- CONFIGURACIÓN GENERAL ---
+META_GLOBAL = 3_000_000          # Límite máximo total de registros
+ARCHIVO_ESTADO = "estado_scraping.json"
+COLECCION = "literatura_phd"
+TAMANO_PAGINA = 200              # Máximo permitido por OpenAlex
+LOTE_QDRANT = 100                # Autoguardado en Qdrant cada 100 registros
+PAUSA_ENTRE_PAGINAS = 0.25       # Reposo preventivo (4 req/seg, seguro para Polite Pool)
+CORREO_POLITE_POOL = "juan.rueda1411@gmail.com"
 
-if not cliente_qdrant.collection_exists(collection_name=coleccion):
+# Amplio espectro de Ciencia Política, Economía Política, Derecho, Historia y Datasets
+EJES_TEMATICOS = [
+    "political science",
+    "comparative politics",
+    "international relations",
+    "political economy",
+    "public policy governance",
+    "political theory philosophy",
+    "constitutional law state",
+    "electoral systems democratization",
+    "security conflict diplomacy",
+    "social movements political behavior",
+    "welfare state development economics",
+    "global governance multilateralism"
+]
+
+# Incluye artículos, libros, capítulos de libros, datasets y working papers
+FILTRO_OPENALEX = "has_abstract:true,type:article|book|book-chapter|dataset|preprint"
+
+print("Iniciando motores de extracción masiva (Etapa 1: Cosecha y Vectorización)...")
+cliente_qdrant = QdrantClient(url="http://localhost:6333")
+modelo_vectores = SentenceTransformer('intfloat/multilingual-e5-small', device='cuda')
+
+if not cliente_qdrant.collection_exists(collection_name=COLECCION):
     cliente_qdrant.create_collection(
-        collection_name=coleccion,
+        collection_name=COLECCION,
         vectors_config=VectorParams(size=384, distance=Distance.COSINE),
     )
+
+def cargar_estado():
+    if os.path.exists(ARCHIVO_ESTADO):
+        with open(ARCHIVO_ESTADO, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {
+        "eje_index": 0,
+        "cursor": "*",
+        "total_indexados": 0
+    }
+
+def guardar_estado(estado):
+    with open(ARCHIVO_ESTADO, "w", encoding="utf-8") as f:
+        json.dump(estado, f, indent=2)
 
 def reconstruir_abstract(inverted_index):
     if not inverted_index:
@@ -25,88 +67,128 @@ def reconstruir_abstract(inverted_index):
             palabras[pos] = palabra
     return " ".join([palabras[i] for i in sorted(palabras.keys())])
 
-def expandir_termino_scraping(concepto_base):
-    print(f"Mapeando subcampos de la ciencia política para: '{concepto_base}'...")
-    prompt = f"""Eres un director de investigación en Ciencia Política Contemporánea.
-    Dado el tema: '{concepto_base}', genera una lista JSON con 5 consultas de búsqueda académica en inglés (de 3 a 5 palabras cada una) que cubran distintas ramas contemporáneas de la disciplina:
-    1. Política Comparada e Instituciones (regímenes, democratización, sistemas electorales, estado).
-    2. Relaciones Internacionales y Geopolítica (gobernanza global, seguridad, orden internacional).
-    3. Economía Política Contemporánea (desarrollo, regulación, mercados, políticas públicas).
-    4. Comportamiento Político y Sociedad (opinión pública, movimientos sociales, polarización).
-    5. Teoría Política Contemporánea y Gobernanza (legitimidad, democracia deliberativa, tecnología).
-    
-    NO te limites a filosofía clásica del siglo XIX. Enfócate en investigación politológica moderna y empírica/teórica actual.
-    Devuelve SOLO un objeto JSON con la clave "queries": ["q1", "q2", "q3", "q4", "q5"]."""
-    
-    resp = ollama.chat(model='hermes3:8b', messages=[{'role': 'user', 'content': prompt}], format='json')
-    try:
-        return json.loads(resp['message']['content']).get("queries", [concepto_base])
-    except:
-        return [concepto_base]
-
-# --- CONFIGURACIÓN DE SCRAPING AMPLIO ---
-concepto_inicial = "contemporary political science"
-consultas_expandidas = expandir_termino_scraping(concepto_inicial)
-print(f"Sub-consultas generadas por Hermes: {consultas_expandidas}")
-
-papers_por_consulta = 4 # Sube este número (ej. 25 o 50) para construir el corpus masivo
-puntos_a_guardar = []
-
-for query in consultas_expandidas:
-    print(f"\n--- Extrayendo en OpenAlex: '{query}' ---")
-    url = f"https://api.openalex.org/works?search={query}&per-page={papers_por_consulta}"
-    resultados = requests.get(url).json().get("results", [])
-
-    for idx, paper in enumerate(resultados, start=1):
-        titulo = paper.get("title", "Sin título")
-        doi = paper.get("doi") or f"no-doi-{abs(hash(titulo))}"
-        anio = paper.get("publication_year", 0)
-        abstract = reconstruir_abstract(paper.get("abstract_inverted_index"))
-        
-        if not abstract:
-            continue
-            
-        print(f"  Clasificando con Hermes: {titulo[:45]}...")
-        
-        prompt_analisis = f"""Analiza este abstract de investigación académica.
-        Devuelve un JSON estricto con estas claves:
-        "subdisciplina": (ej. Política Comparada, Relaciones Internacionales, Economía Política, Políticas Públicas, Teoría Política, Derecho Público),
-        "conceptos_clave": [lista de 3 a 5 variables, instituciones o fenómenos políticos estudiados],
-        "enfoque_metodologico": (ej. cuantitativo, cualitativo, estudio de caso, formal/teórico, comparado),
-        "tesis_central": "síntesis precisa en 1 frase en español".
-        
-        Abstract: {abstract}"""
-        
-        resp_llm = ollama.chat(model='hermes3:8b', messages=[{'role': 'user', 'content': prompt_analisis}], format='json')
-        
+def peticion_con_reposo(url, headers):
+    espera = 2
+    while True:
         try:
-            analisis = json.loads(resp_llm['message']['content'])
-        except:
-            analisis = {"subdisciplina": "General", "conceptos_clave": [], "enfoque_metodologico": "N/A", "tesis_central": ""}
+            resp = requests.get(url, headers=headers, timeout=20)
+            if resp.status_code == 200:
+                return resp.json()
+            elif resp.status_code == 429:
+                print(f"  [Límite de velocidad 429] Reposando {espera}s antes de reintentar...")
+                time.sleep(espera)
+                espera = min(espera * 2, 120) # Backoff exponencial hasta 2 minutos
+            elif resp.status_code >= 500:
+                print(f"  [Error servidor OpenAlex {resp.status_code}] Reposando 10s...")
+                time.sleep(10)
+            else:
+                print(f"  [Aviso HTTP {resp.status_code}] Saltando bloque...")
+                return None
+        except requests.exceptions.RequestException as e:
+            print(f"  [Error de red] {e}. Reposando 15s...")
+            time.sleep(15)
 
-        # Vectorizamos combinando título, subdisciplina, conceptos clave y abstract
-        nodos = ", ".join(analisis.get("conceptos_clave", []))
-        subdisc = analisis.get("subdisciplina", "")
-        texto_enriquecido = f"passage: {titulo}. Subdisciplina: {subdisc}. Conceptos: {nodos}. {abstract}"
-        
-        vector = modelo_vectores.encode(texto_enriquecido).tolist()
-        id_unico = abs(hash(doi)) % (10 ** 9)
-        
-        puntos_a_guardar.append(
-            PointStruct(
-                id=id_unico, 
-                vector=vector, 
-                payload={
+# --- EJECUCIÓN CONTINUA CON CHECKPOINTS ---
+estado = cargar_estado()
+headers = {"User-Agent": f"mailto:{CORREO_POLITE_POOL}"}
+
+print(f"Estado cargado: {estado['total_indexados']:,} registros previos | Eje #{estado['eje_index'] + 1}")
+
+try:
+    while estado["eje_index"] < len(EJES_TEMATICOS) and estado["total_indexados"] < META_GLOBAL:
+        eje_actual = EJES_TEMATICOS[estado["eje_index"]]
+        print(f"\n==========================================")
+        print(f"ETAPA 1 - EJE [{estado['eje_index'] + 1}/{len(EJES_TEMATICOS)}]: '{eje_actual}'")
+        print(f"==========================================")
+
+        while estado["cursor"] and estado["total_indexados"] < META_GLOBAL:
+            url = (
+                f"https://api.openalex.org/works?"
+                f"search={eje_actual}&filter={FILTRO_OPENALEX}"
+                f"&per-page={TAMANO_PAGINA}&cursor={estado['cursor']}"
+            )
+
+            datos = peticion_con_reposo(url, headers)
+            if not datos:
+                break
+
+            resultados = datos.get("results", [])
+            siguiente_cursor = datos.get("meta", {}).get("next_cursor")
+
+            if not resultados:
+                print(f"Fin de resultados disponibles para '{eje_actual}'.")
+                break
+
+            textos_batch = []
+            metadatos_batch = []
+            ids_batch = []
+
+            for paper in resultados:
+                titulo = paper.get("title") or "Sin título"
+                openalex_id = paper.get("id", "")
+                doi = paper.get("doi") or openalex_id
+                tipo_obra = paper.get("type", "unknown") # article, book, dataset, etc.
+                anio = paper.get("publication_year") or 0
+                citas = paper.get("cited_by_count") or 0
+                idioma = paper.get("language") or "unknown"
+                
+                # Extraemos los conceptos oficiales ya etiquetados por OpenAlex
+                conceptos = [c.get("display_name") for c in paper.get("concepts", [])[:6] if c.get("display_name")]
+                abstract = reconstruir_abstract(paper.get("abstract_inverted_index"))
+
+                if len(abstract) < 80:
+                    continue
+
+                texto_vector = f"passage: [{tipo_obra}] {titulo}. Temas: {', '.join(conceptos)}. {abstract}"
+                textos_batch.append(texto_vector)
+                
+                # ID numérico determinista basado en el ID único de OpenAlex
+                id_unico = abs(hash(openalex_id)) % (10 ** 12)
+                ids_batch.append(id_unico)
+                
+                metadatos_batch.append({
                     "titulo": titulo,
                     "doi": doi,
+                    "openalex_id": openalex_id,
+                    "tipo": tipo_obra,
                     "anio": anio,
-                    "query_origen": query,
+                    "citas": citas,
+                    "idioma": idioma,
+                    "conceptos": conceptos,
+                    "eje_origen": eje_actual,
                     "abstract": abstract,
-                    "analisis_ia": analisis
-                }
-            )
-        )
+                    "enriquecido_hermes": False
+                })
 
-if puntos_a_guardar:
-    cliente_qdrant.upsert(collection_name=coleccion, points=puntos_a_guardar)
-    print(f"\n¡Éxito! {len(puntos_a_guardar)} registros de ciencia política contemporánea guardados en Qdrant.")
+            # Vectorización masiva en GPU por lotes (ultra rápida)
+            if textos_batch:
+                vectores = modelo_vectores.encode(textos_batch, batch_size=64, show_progress_bar=False).tolist()
+                puntos = [
+                    PointStruct(id=ids_batch[i], vector=vectores[i], payload=metadatos_batch[i])
+                    for i in range(len(textos_batch))
+                ]
+                
+                # Autoguardado en Qdrant
+                cliente_qdrant.upsert(collection_name=COLECCION, points=puntos)
+                estado["total_indexados"] += len(puntos)
+
+            # Actualizamos el cursor y guardamos el checkpoint en disco
+            estado["cursor"] = siguiente_cursor
+            guardar_estado(estado)
+
+            print(f"  [Checkpoint] Total en Qdrant: {estado['total_indexados']:,} / {META_GLOBAL:,} | Último tipo: {metadatos_batch[-1]['tipo'] if metadatos_batch else 'N/A'}")
+            
+            # Reposo preventivo para evitar saturar la red o el servidor
+            time.sleep(PAUSA_ENTRE_PAGINAS)
+
+        # Pasamos al siguiente eje temático y reiniciamos el cursor
+        estado["eje_index"] += 1
+        estado["cursor"] = "*"
+        guardar_estado(estado)
+
+except KeyboardInterrupt:
+    print("\n[Pausa manual detectada] Guardando checkpoint exacto antes de salir...")
+    guardar_estado(estado)
+    print(f"Progreso asegurado en '{ARCHIVO_ESTADO}'. Total guardado: {estado['total_indexados']:,}.")
+
+print("\nProceso detenido o completado.")
