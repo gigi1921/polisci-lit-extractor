@@ -36,7 +36,7 @@ FILTRO_OPENALEX = "has_abstract:true,type:article|book|book-chapter|dataset|prep
 
 print("Iniciando motores de extracción masiva (Etapa 1: Cosecha y Vectorización)...")
 cliente_qdrant = QdrantClient(url="http://localhost:6333")
-modelo_vectores = SentenceTransformer('intfloat/multilingual-e5-small', device='cuda')
+modelo_vectores = SentenceTransformer('intfloat/multilingual-e5-small')
 
 if not cliente_qdrant.collection_exists(collection_name=COLECCION):
     cliente_qdrant.create_collection(
